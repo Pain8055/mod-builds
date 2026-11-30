@@ -50,6 +50,15 @@ def failure(error, settled):
     return {"state": "failed", "error": error, "settled": settled, "at": int(time.time())}
 
 
+def upload_to_release(gh, tag, path):
+    """Upload `path` to `tag`, creating the release if it does not exist yet."""
+    try:
+        gh("release", "upload", tag, str(path), "--clobber")
+    except subprocess.CalledProcessError:
+        gh("release", "create", tag, "--prerelease", "--title", tag, "--notes", "", check=False)
+        gh("release", "upload", tag, str(path), "--clobber")
+
+
 def publish(result, job, ask, built, gh, out):
     """Puts the answer up and lets the sealed mods go; `gh` runs the GitHub CLI."""
     if not re.fullmatch(r"[0-9a-f]{24}", job) or not re.fullmatch(r"[0-9a-f]{32}", ask):
@@ -63,13 +72,13 @@ def publish(result, job, ask, built, gh, out):
         # The library first: its status is what says it is there.
         so = out / f"{job}.so"
         os.replace(library, so)
-        gh("release", "upload", results, str(so), "--clobber")
+        upload_to_release(gh, results, so)
         (out / f"{job}.json").write_text(json.dumps(status))
-        gh("release", "upload", results, str(out / f"{job}.json"), "--clobber")
+        upload_to_release(gh, results, out / f"{job}.json")
         gh("release", "delete-asset", results, f"{job}.failed.json", "-y", check=False)
     else:
         (out / f"{job}.failed.json").write_text(json.dumps(status))
-        gh("release", "upload", results, str(out / f"{job}.failed.json"), "--clobber")
+        upload_to_release(gh, results, out / f"{job}.failed.json")
     gh("release", "delete-asset", "requests", f"{ask}.bin", "-y", check=False)
     print(json.dumps({k: v for k, v in status.items() if k != "build"}))
 
