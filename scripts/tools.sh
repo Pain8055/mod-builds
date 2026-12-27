@@ -20,7 +20,12 @@ ls "$HOME/android/ndk/28.2.13676358/toolchains" "$HOME/android/build-tools/35.0.
 
 rev=$(sed -n 's/^MIXINS_REV=//p' "$root/source/packaging/android/native_build.sh")
 git_url=$(sed -n 's/^MIXINS_GIT=//p' "$root/source/packaging/android/native_build.sh")
-cargo install --locked --git "$git_url" --rev "$rev" --root "$root/base/mixins-${rev:0:12}" horizon-mixins-cli
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+echo "Installing horizon-mixins-cli from $git_url (rev: $rev)"
+if ! cargo install --locked --git "$git_url" --rev "$rev" --root "$root/base/mixins-${rev:0:12}" horizon-mixins-cli; then
+  echo "WARN: pinned MIXINS_REV=$rev failed; retrying from repository HEAD without --locked" >&2
+  cargo install --git "$git_url" --root "$root/base/mixins-${rev:0:12}" horizon-mixins-cli
+fi
 
 cargo fetch --locked --manifest-path "$root/source/Cargo.toml"
 # The std a version builds with the game since starling-client/starling#611 (build_apk.py's BUILD_STD): its

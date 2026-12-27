@@ -16,6 +16,9 @@
 // from GitHub, and comes here only for a mod the index doesn't have:
 //
 //   POST /v2/mod?build=B&abi=A the mod's .hmod in the body: {"job", "repo", "tag"}, or {"error"}
+//   POST /v2/mods?build=B&abi=A the mods with mixins a game has on, built together as Sunrise's desktop
+//                               builds them (one library): each package after its length (4 bytes,
+//                               big-endian); the same answer
 //   GET  /v2/mod/B/J           where job J stands, when its answer is long in coming
 //
 // J is the .hmod's SHA-256 (32 digits) and the ABI, `<sha>.<abi>`; its answer is J.json or
@@ -32,7 +35,7 @@
 // wrangler.toml's [vars] (README.md, "Your own build service"). Nothing about a player is kept: an
 // address only counts its builds for a day, hashed, in this location's cache.
 
-const MAIN_REPO = "Pain8055/mod-builds";
+const MAIN_REPO = "starling-client/mod-builds";
 // The repository the service builds in and stores to: env.REPO, the same for every request of a
 // deployment, read at the start of each one.
 let REPO = MAIN_REPO;
@@ -41,15 +44,19 @@ const UPLOADS = "https://uploads.github.com";
 const downloads = () => `https://github.com/${REPO}/releases/download`;
 const WORKFLOW = "build.yml";
 const MOD_WORKFLOW = "mod.yml";
+const CLEAN_WORKFLOW = "clean.yml";
 const REQUESTS = "requests";
 const RESULTS = "results";
 // The store's own release: builds.json, every game build the store serves (scripts/store.py).
 const STORE = "store";
+// A build's index in its mods-<build> release (scripts/store.py INDEX).
+const INDEX = "index.json";
 
 // What the game sends at most (its LARGEST_REQUEST).
 export const MAX_BODY = 32 << 20;
-// Builds a day from one address, and from everyone through one Cloudflare location.
-export const PER_ADDRESS = 32;
+// Builds a day from one address, and from everyone through one Cloudflare location. 32 from one address
+// stopped a player testing four builds of nine mods in a day (2026-11-28); PER_DAY guards GitHub.
+export const PER_ADDRESS = 100;
 export const PER_DAY = 1500;
 const DAY = 24 * 3600;
 // How long a build may take before the game is told it is lost (its own wait is 90 minutes).
@@ -83,6 +90,12 @@ const EVERYONES_LIMIT = "The build service has done all it can today. Try again 
 const UNAVAILABLE = "The build service can't reach GitHub right now. Try again later.";
 
 export default {
+  // The cleaner (clean.yml) every hour from here: GitHub's own schedule went 6 hours without a run on
+  // 2026-12-10 while the 0.9.2 store filled, and every new Compile of 0.9.2 failed to publish.
+  async scheduled(event, env, ctx) {
+    REPO = repoOf(env);
+    await github(env, "POST", `/actions/workflows/${CLEAN_WORKFLOW}/dispatches`, { ref: "main" });
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
@@ -96,6 +109,7 @@ export default {
         if (parts.length === 4 && parts[3] === "lib") return await library(parts[2], request);
       }
       if (request.method === "POST" && url.pathname === "/v2/mod") return await modBuild(request, url, env, ctx);
+      if (request.method === "POST" && url.pathname === "/v2/mods") return await modSetBuild(request, url, env, ctx);
       if (
         request.method === "GET" &&
         parts.length === 4 &&
@@ -109,7 +123,7 @@ export default {
       return answer(404, { error: NOT_HERE });
     } catch (e) {
       console.log(`${request.method} ${url.pathname}: ${e?.stack ?? e}`);
-      return answer(503, { error: `${e?.message ?? e}` });
+      return answer(503, { error: UNAVAILABLE });
     }
   },
 };
@@ -198,7 +212,7 @@ async function modBuild(request, url, env, ctx) {
   const job = await modJobOf(body, abi);
   const tag = modsTag(build);
   const told = { job, repo: REPO, tag };
-  if (await there(tag, `${job}.json`)) return answer(200, told);
+  if (await builtAnswer(env, ctx, build, job, known.shards)) return answer(200, told);
   const failure = await jsonIn(tag, `${job}.failed.json`);
   if (failure?.settled) return answer(200, told);
   const ask = await askOf(build, job);
@@ -218,13 +232,73 @@ async function modBuild(request, url, env, ctx) {
 }
 
 /**
+ * Compile v2's set job: the mods with mixins a game has on, built together (mod.yml with `set`), as
+ * Sunrise's desktop builds them: rows of several mods on one game function go into one copy of it, and
+ * two mods built apart each brought their own copy, which the game refused (2026-11-28). The body is
+ * each package after its length; the job is the set's, so the same mods on the same build are built once.
+ */
+async function modSetBuild(request, url, env, ctx) {
+  const build = url.searchParams.get("build") ?? "";
+  const abi = url.searchParams.get("abi") ?? "";
+  if (!BUILD.test(build) || !ABIS.includes(abi)) return answer(400, { error: NO_SUCH_BUILD });
+  const body = await bodyOf(request);
+  if (!body) return answer(413, { error: "That is too big to compile." });
+  const job = await modSetJobOf(body, abi);
+  if (!job) return answer(400, { error: "That is not a set of mods: two packages or more, each once." });
+  const known = (await builds()).find((b) => b.build === build);
+  if (!known?.abis?.[abi]) return answer(400, { error: NO_SUCH_BUILD });
+  const tag = modsTag(build);
+  const told = { job, repo: REPO, tag };
+  if (await builtAnswer(env, ctx, build, job, known.shards)) return answer(200, told);
+  const failure = await jsonIn(tag, `${job}.failed.json`);
+  if (failure?.settled) return answer(200, told);
+  const ask = await askOf(build, job);
+  if (await there(REQUESTS, `${ask}.bin`)) return answer(200, told);
+
+  const limited = await limit(request, ctx);
+  if (limited) return limited;
+
+  const { sealed, key } = await seal(body);
+  // Two games asking at once: the second upload finds the first's, and builds nothing.
+  if (!(await upload(env, ctx, REQUESTS, `${ask}.bin`, sealed))) return answer(200, told);
+  await github(env, "POST", `/actions/workflows/${MOD_WORKFLOW}/dispatches`, {
+    ref: "main",
+    inputs: { build, abi, job, ask, key, set: "1" },
+  });
+  return answer(200, told);
+}
+
+/**
+ * The set job of `body` (each package after its length, 4 bytes big-endian) for `abi`: its source is the
+ * SHA-256 of the packages' SHA-256s, sorted and joined by newlines (mod-builds' mod_lib.py set_source, the
+ * game's the same), and the job is that source's as a package's is. Null for a body that is not two
+ * packages or more, each once.
+ */
+export async function modSetJobOf(body, abi) {
+  const bytes = new Uint8Array(body);
+  const digests = [];
+  let at = 0;
+  while (at < bytes.length) {
+    if (at + 4 > bytes.length) return null;
+    const size = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0;
+    if (size === 0 || at + 4 + size > bytes.length) return null;
+    digests.push(hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(at + 4, at + 4 + size)))));
+    at += 4 + size;
+  }
+  if (digests.length < 2 || new Set(digests).size !== digests.length) return null;
+  const listed = new TextEncoder().encode([...digests].sort().join("\n"));
+  return `${hex(new Uint8Array(await crypto.subtle.digest("SHA-256", listed))).slice(0, 32)}.${abi}`;
+}
+
+/**
  * Where a v2 job stands, for a game whose answer is long in coming (it waits on GitHub itself and
  * asks here every ten minutes or so): its answer, its place in the line, or that its run ended
  * without one, which lets the request go so that asking again builds it again.
  */
 async function modStatus(build, job, env, ctx) {
   const tag = modsTag(build);
-  const done = await jsonIn(tag, `${job}.json`);
+  const known = (await builds()).find((b) => b.build === build);
+  const done = await builtAnswer(env, ctx, build, job, known?.shards);
   if (done) return answer(200, done);
   const ask = await askOf(build, job);
   if (await there(REQUESTS, `${ask}.bin`)) {
@@ -245,7 +319,45 @@ async function modStatus(build, job, env, ctx) {
     const { state, error, settled } = failure;
     return answer(200, { state, error, settled: Boolean(settled) });
   }
-  return answer(404, { error: "No such job." });
+  // Nothing of it here: the game is told this one mod did not finish, and asking again builds it. A 404
+  // ended the whole Compile with "the build server lost the job", every time (2026-12-11).
+  return answer(200, { state: "failed", error: DID_NOT_FINISH, settled: false });
+}
+
+/**
+ * The answer of a v2 job built for `build`, or null when it must be built (again). A game waits for its
+ * `<job>.json` in the store and reads nothing else (Starling 0.9.2 and before), so a library whose answer the
+ * cleaner pruned (the index holds its row) has the answer put back from that row. A library with neither,
+ * as the 180 whose rows a broken index step dropped (2026-12-11), is built again: publish puts both up.
+ * Told "built" for those, the game waited for an answer that never came, and the service's 404 ended its
+ * Compile with "the build server lost the job" on every try.
+ */
+async function builtAnswer(env, ctx, build, job, shards) {
+  const tag = modsTag(build);
+  const done = await jsonIn(tag, `${job}.json`);
+  if (done) return done;
+  if (!(await there(libTag(build, job, shards), `${job}.so`))) return null;
+  const index = await jsonIn(tag, INDEX);
+  const row = Array.isArray(index?.mods) ? index.mods.find((r) => r?.job === job && r?.state === "done") : null;
+  if (!row) return null;
+  const { job: _job, file: _file, asset: _asset, ...answerOf } = row;
+  try {
+    await upload(env, ctx, tag, `${job}.json`, new TextEncoder().encode(JSON.stringify(answerOf)));
+  } catch (e) {
+    // The release full, or GitHub out of reach: built again, and its publish makes room.
+    console.log(`put back ${job}.json: ${e}`);
+    return null;
+  }
+  return answerOf;
+}
+
+/**
+ * The release job `job`'s library is in: mods-<build>-lib<n> for a build of `shards` (builds.json, from 2026-12-10 on:
+ * one release held its libraries and answers and filled up), else mods-<build> (scripts/store.py lib_tag).
+ */
+export function libTag(build, job, shards) {
+  const n = Number(shards) || 0;
+  return n > 0 ? `${modsTag(build)}-lib${Math.floor((parseInt(job[0], 16) * n) / 16)}` : modsTag(build);
 }
 
 /** The release of game build `build` in the store: its index.json and its mods' libraries. */

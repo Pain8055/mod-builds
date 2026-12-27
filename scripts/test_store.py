@@ -145,6 +145,12 @@ class Builds(unittest.TestCase):
             self.assertTrue(status["settled"])
         self.assertFalse((self.dir / "evil").exists())
 
+    def test_a_package_refused_before_its_manifest_is_still_an_answer_about_the_catalogs_mod(self):
+        row = {**self.job(b"not a zip at all"), "id": "wrench", "version": "1.0.0"}
+        status = mod_lib.build_one(row, self.mods, self.source, self.result, BUILD, "quick")
+        self.assertEqual((status["state"], status["id"], status["version"]), ("failed", "wrench", "1.0.0"))
+        self.assertEqual(store.about_of(status, row["job"])["id"], "wrench")
+
     def test_a_compile_error_is_the_mods_own_and_settled(self):
         body = hmod({"horizon-mod.toml": MANIFEST, "Cargo.toml": CARGO, "src/lib.rs": "", "src/broken.rs": ""})
         status, _ = self.build(body)
@@ -195,6 +201,45 @@ class Publish(unittest.TestCase):
         self.assertEqual(set(status), {"state", "id", "version", "source", "abi", "build", "library", "sha256", "size",
                                        "identity"})
 
+    def test_a_build_of_shards_puts_its_library_in_its_release_and_names_it(self):
+        # 0.9.1 and 0.9.2 kept libraries and answers in one release and filled it (2026-12-10).
+        builds = Builds()
+        builds.setUp()
+        _, job = builds.build(MOD)
+        import os
+        os.environ["JOB"] = job
+        try:
+            store.publish(builds.result, BUILD, self.gh, self.dir / "answer", "0" * 32, shards=store.SHARDS)
+        finally:
+            del os.environ["JOB"]
+        home = f"mods-{BUILD}-lib{int(job[0], 16) * store.SHARDS // 16}"
+        self.assertEqual(store.lib_tag(BUILD, job, store.SHARDS), home)
+        uploads = [(a[2], pathlib.Path(a[3]).name) for a, _ in self.calls if a[:2] == ("release", "upload")]
+        self.assertEqual(uploads, [(home, f"{job}.so"), (f"mods-{BUILD}", f"{job}.json")])
+        status = json.loads(next(data for args, data in self.calls if args[1] == "upload" and args[3].endswith(".json")))
+        self.assertEqual(status["release"], home)
+        self.assertEqual(store.entry(status, job, 7)["release"], home)
+        self.assertNotIn("release", store.entry({**status, "release": "elsewhere"}, job, 7))
+
+    def test_a_catalogs_answers_go_into_the_index_not_up_as_files(self):
+        # Hundreds of answer files from one catalog filled the 0.9.1 store (2026-12-10).
+        builds = Builds()
+        builds.setUp()
+        _, job = builds.build(MOD)
+        put = []
+        store.publish(builds.result, BUILD, self.gh, self.dir / "answer", into_index=put.extend)
+        uploads = [pathlib.Path(a[3]).name for a, _ in self.calls if a[:2] == ("release", "upload")]
+        self.assertEqual(uploads, [f"{job}.so"])
+        self.assertEqual([(r["job"], r["state"]) for r in put], [(job, "done")])
+        failed = {"state": "failed", "job": "f" * 32 + ".arm64-v8a", "id": "x", "error": "no", "settled": True}
+        made = store.with_rows({"mods": [], "failed": [{**failed, "job": job}]}, BUILD, put + [failed])
+        self.assertEqual([r["job"] for r in made["mods"]], [job])
+        self.assertEqual([r["job"] for r in made["failed"]], [failed["job"]])
+        # The index after keeps them: the library is there, the failure is for good.
+        listed = [{"name": f"{job}.so", "id": 1}]
+        again = store.index(BUILD, listed, lambda name: None, made)
+        self.assertEqual(([r["job"] for r in again["mods"]], [r["job"] for r in again["failed"] if r["job"] == failed["job"]]),
+                         ([job], [failed["job"]]))
     def test_a_build_that_never_ended_may_be_asked_again(self):
         job = store.job_of("a" * 64, "arm64-v8a")
         import os
@@ -210,6 +255,73 @@ class Publish(unittest.TestCase):
         with self.assertRaises(SystemExit):
             store.publish(self.dir, "../etc", self.gh, self.dir / "answer", "0" * 32)
         self.assertEqual(self.calls, [])
+
+
+class Room(unittest.TestCase):
+    def test_a_full_release_loses_its_oldest_held_answers_before_a_publish(self):
+        # The 0.9.1 catalog filled its store with hundreds of answers in one run (2026-12-10).
+        import time
+        from unittest import mock
+        import clean
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 7200))
+        new = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        listed = [{"name": "index.json", "id": 0, "created_at": old}]
+        listed += [{"name": f"{i:032x}.arm64-v8a.so", "id": 1, "created_at": old} for i in range(495)]
+        listed += [{"name": f"{i:032x}.arm64-v8a.json", "id": 2, "created_at": old if i < 300 else new} for i in range(495)]
+        index = {"mods": [{"id": f"m{i}", "job": f"{i:032x}.arm64-v8a"} for i in range(495)], "failed": []}
+        gone = []
+        with mock.patch.object(clean, "assets", return_value=listed), \
+                mock.patch.object(clean, "delete", side_effect=gone.append), \
+                mock.patch.object(store, "index_now", return_value=index), \
+                mock.patch.dict("os.environ", {"GH_REPO": "owner/repo"}):
+            store.make_room("mods-x", 40)
+        # 991 there, 40 coming, 990 at most: 41 go, answers only, the ones a phone may wait on kept.
+        self.assertEqual(len(gone), 41)
+        self.assertTrue(all(a["name"].endswith(".json") and int(a["name"][:32], 16) < 300 for a in gone))
+        gone.clear()
+        with mock.patch.object(clean, "assets", return_value=listed[:900]), \
+                mock.patch.object(clean, "delete", side_effect=gone.append):
+            store.make_room("mods-x", 40)
+        self.assertEqual(gone, [])
+
+class IndexNow(unittest.TestCase):
+    def test_the_index_is_read_by_its_asset_never_the_cached_download_link(self):
+        # 0.9.2's catalog read back a cached copy of the index it had just put up and lost its rows (2026-12-11).
+        from unittest import mock
+        listed = [{"name": "a.so", "id": 5}, {"name": "index.json", "id": 9}]
+        ran = []
+
+        def run(args, **kwargs):
+            ran.append(args)
+            return mock.Mock(stdout=b'{"mods": [1]}')
+        with mock.patch.object(store.subprocess, "run", side_effect=run), \
+                mock.patch.object(store, "fetch_json", side_effect=AssertionError("cached link")), \
+                mock.patch.dict("os.environ", {"GH_REPO": "owner/repo"}):
+            self.assertEqual(store.index_now("mods-x", listed), {"mods": [1]})
+            self.assertIsNone(store.index_now("mods-x", listed[:1]))
+        self.assertEqual(ran, [["gh", "api", "-H", "Accept: application/octet-stream",
+                                "repos/owner/repo/releases/assets/9"]])
+
+    def test_an_index_another_run_replaced_is_read_again_and_never_taken_for_none(self):
+        from unittest import mock
+        old, new = [{"name": "index.json", "id": 9}], [{"name": "index.json", "id": 10}]
+
+        def run(args, **kwargs):
+            if args[-1].endswith("/9"):
+                raise store.subprocess.CalledProcessError(1, args, stderr=b"HTTP 404")
+            return mock.Mock(stdout=b'{"mods": [2]}')
+
+        def reading(listings):
+            return (mock.patch.object(store.subprocess, "run", side_effect=run),
+                    mock.patch.object(store, "release_assets", side_effect=listings),
+                    mock.patch.object(store.time, "sleep"),
+                    mock.patch.dict("os.environ", {"GH_REPO": "owner/repo"}))
+        a, b, c, d = reading([[], new])
+        with a, b, c, d:
+            self.assertEqual(store.index_now("mods-x", old), {"mods": [2]})
+        a, b, c, d = reading([[], [], []])
+        with a, b, c, d, self.assertRaises(SystemExit):
+            store.index_now("mods-x", old)
 
 
 class Index(unittest.TestCase):
@@ -253,6 +365,28 @@ class Index(unittest.TestCase):
         third = store.index(BUILD, listed[1:], lambda name: read.append(name), second)
         self.assertEqual([m["id"] for m in third["mods"]], ["carryblock"])
 
+    def test_an_answer_pruned_keeps_its_row_while_the_library_stays(self):
+        a, done = self.status("veinminer", "0.3.0")
+        b, failed = self.status("wrench", "1.0.0", state="failed")
+        old, new = "2026-11-20T23:14:48Z", "2026-11-27T12:00:00Z"
+        listed = [{"name": f"{a}.so", "id": 1, "created_at": old}, {"name": f"{a}.json", "id": 2, "created_at": old},
+                  {"name": f"{b}.failed.json", "id": 3, "created_at": old}, {"name": "index.json", "id": 4,
+                                                                             "created_at": old}]
+        first = store.index(BUILD, listed, {f"{a}.json": done, f"{b}.failed.json": failed}.get)
+        now = store.calendar.timegm((2026, 11, 27, 13, 0, 0, 0, 0, 0))
+        self.assertEqual(sorted(x["id"] for x in store.prunable(first, listed, now)), [2, 3])
+        # A fresh answer stays: a phone that asked may still be reading it.
+        fresh = [dict(x, created_at=new) for x in listed]
+        self.assertEqual(store.prunable(first, fresh, now), [])
+        # The answers gone, the rows stay: the library is there, and a failure for good is for good.
+        left = [x for x in listed if x["id"] not in (2, 3)]
+        second = store.index(BUILD, left, lambda name: self.fail(f"read {name}"), first)
+        self.assertEqual([m["id"] for m in second["mods"]], ["veinminer"])
+        self.assertEqual([m["id"] for m in second["failed"] if not m["job"].startswith("unplayable-")], ["wrench"])
+        # The library gone too (clean.py), its mod goes.
+        third = store.index(BUILD, [x for x in left if x["id"] != 1], lambda name: None, second)
+        self.assertEqual(third["mods"], [])
+
     def test_an_answer_that_lies_about_its_job_is_left_out(self):
         a, done = self.status("veinminer", "0.3.0")
         done["source"] = "f" * 64
@@ -274,6 +408,21 @@ class Plan(unittest.TestCase):
         "revoked": [{"id": "gone", "reason": "taken down"}, {"id": "badfile", "sha256": "e" * 64}],
     }
 
+    def test_only_the_newest_version_is_built_and_the_one_before_when_it_failed_for_good(self):
+        # 0.9.2's store held 144 older versions among 370 libraries, which clean.py pruned and the next catalog built
+        # again; it filled up (2026-12-10).
+        catalog = {"projects": [{"id": "tweaks", "kind": "native-mod", "versions": [
+            {"version": "0.2.0", "file": {"url": "https://x/2.hmod", "size": 9, "sha256": "2" * 64}},
+            {"version": "0.1.5", "file": {"url": "https://x/15.hmod", "size": 9, "sha256": "1" * 64}},
+            {"version": "0.1.0", "file": {"url": "https://x/10.hmod", "size": 9, "sha256": "0" * 64}},
+        ]}]}
+        job = lambda digit: store.job_of(digit * 64, "arm64-v8a")
+        versions = lambda have: [p["version"] for p in store.plan(catalog, BUILD, ["arm64-v8a"], have)]
+        self.assertEqual(versions(None), ["0.2.0"])
+        self.assertEqual(versions({"mods": [{"job": job("2")}], "failed": []}), [])
+        failed = {"job": job("2"), "settled": True, "error": "error[E0034]"}
+        self.assertEqual(versions({"mods": [], "failed": [failed]}), ["0.1.5"])
+        self.assertEqual(versions({"mods": [{"job": job("1")}], "failed": [failed]}), [])
     def test_the_catalogs_native_mods_for_this_game_not_revoked_nor_built(self):
         planned = store.plan(self.catalog, BUILD, ["arm64-v8a"], None, "26.3")
         self.assertEqual([(p["id"], p["version"], p["job"]) for p in planned],

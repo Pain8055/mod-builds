@@ -1,15 +1,22 @@
 name: clean
-# The Compile service's releases kept small (scripts/clean.py): every six hours, and by hand.
+# The Compile service's releases kept small (scripts/clean.py): every hour, a few deletions at a time (DELETIONS), and
+# by hand.
 on:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
+# One cleaner at a time: two would delete the same assets.
+concurrency:
+  group: clean
+  cancel-in-progress: false
 jobs:
   clean:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Each deletion is one API call: a store release pruned near the limit takes hundreds (2026-12-05, after 12 days
+    # without a clean, 15 minutes cleaned two releases).
+    timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}

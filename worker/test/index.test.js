@@ -2,7 +2,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createDecipheriv, createHash, generateKeyPairSync, verify } from "node:crypto";
-import worker, { jobOf, seal, repoOf, modJobOf, askOf, modsTag, PER_ADDRESS, MAX_BODY } from "../src/index.js";
+import worker, { jobOf, seal, repoOf, modJobOf, modSetJobOf, askOf, modsTag, libTag, PER_ADDRESS, MAX_BODY } from "../src/index.js";
 
 const REPO = "starling-client/mod-builds";
 const COMMIT = "ac874422ed8f892505ff73d67ae486ecfee7a516";
@@ -32,6 +32,7 @@ class GitHub {
   modRuns = [];
   dispatched = [];
   modDispatched = [];
+  cleanDispatched = [];
   deleted = [];
   calls = 0;
   async fetch(input, init = {}) {
@@ -90,6 +91,7 @@ class GitHub {
     for (const [workflow, dispatched, runs] of [
       ["build.yml", this.dispatched, this.runs],
       ["mod.yml", this.modDispatched, this.modRuns],
+      ["clean.yml", this.cleanDispatched, []],
     ]) {
       if (method === "POST" && path === `/actions/workflows/${workflow}/dispatches`) {
         dispatched.push(JSON.parse(init.body));
@@ -587,8 +589,34 @@ test("a v2 job long in coming: its place in line, its answer, or lost and asked 
   const done = { state: "done", sha256: "c".repeat(64), size: 9 };
   github.assets[modsTag(BUILD)].set(`${job}.json`, new TextEncoder().encode(JSON.stringify(done)));
   assert.deepEqual(await (await call("GET", `/v2/mod/${BUILD}/${job}`)).json(), done);
-  assert.equal((await call("GET", `/v2/mod/${BUILD}/${"f".repeat(32)}.arm64-v8a`)).status, 404);
+  // A job it knows nothing of did not finish, for that mod alone: a 404 ends the game's whole Compile.
+  const unknown = await call("GET", `/v2/mod/${BUILD}/${"f".repeat(32)}.arm64-v8a`);
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(await unknown.json(), { state: "failed", error: "The build on GitHub did not finish. Try again.", settled: false });
   assert.equal((await call("GET", `/v2/mod/${BUILD}/${job.replace("arm64-v8a", "mips")}`)).status, 404);
+});
+
+test("a library whose answer was pruned gets it back from the index; one with no row is built again", async () => {
+  store();
+  const job = await modJobOf(hmod, "arm64-v8a");
+  const shelf = github.assets[modsTag(BUILD)];
+  const row = { state: "done", job, id: "appleskin", source: "a".repeat(64), abi: "arm64-v8a", file: `${job}.so`, library: "libappleskin.so", sha256: "c".repeat(64), size: 9, identity: `${BUILD} appleskin`, asset: 5 };
+  shelf.set(`${job}.so`, new Uint8Array([1]));
+  shelf.set("index.json", new TextEncoder().encode(JSON.stringify({ schema: 1, build: BUILD, mods: [row], failed: [] })));
+  // Asked for: built, and its answer is in the store again, where the game waits for it.
+  assert.equal((await call("POST", `/v2/mod?build=${BUILD}&abi=arm64-v8a`, { body: hmod })).status, 200);
+  assert.equal(github.modDispatched.length, 0, "nothing built");
+  const { job: _j, file: _f, asset: _a, ...answer } = row;
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(shelf.get(`${job}.json`))), answer);
+  // Its answer pruned again, a game long waiting asks the service: the same answer, put back.
+  shelf.delete(`${job}.json`);
+  assert.deepEqual(await (await call("GET", `/v2/mod/${BUILD}/${job}`)).json(), answer);
+  assert.ok(shelf.has(`${job}.json`));
+  // A library the index lost the row of: built again, not told "built" with no answer ever coming.
+  shelf.delete(`${job}.json`);
+  shelf.set("index.json", new TextEncoder().encode(JSON.stringify({ schema: 1, build: BUILD, mods: [], failed: [] })));
+  assert.equal((await call("POST", `/v2/mod?build=${BUILD}&abi=arm64-v8a`, { body: hmod })).status, 200);
+  assert.equal(github.modDispatched.length, 1);
 });
 
 test("the v1 answer names the repository the game waits in, a fork's too", async () => {
@@ -596,4 +624,31 @@ test("the v1 answer names the repository the game waits in, a fork's too", async
   github.repo = "sayo/mod-builds";
   const told = await (await call("POST", "/v1/build?version=0.8.0", { body: mods, as: fork })).json();
   assert.deepEqual(told, { job: await jobOf("0.8.0", COMMIT, mods), repo: "sayo/mod-builds" });
+});
+
+test("a set job is the SHA-256 of its packages' SHA-256s, sorted, whatever their order", async () => {
+  const frame = (...packages) =>
+    Buffer.concat(packages.flatMap((p) => [Buffer.from([p.length >>> 24, (p.length >>> 16) & 255, (p.length >>> 8) & 255, p.length & 255]), p]));
+  const a = Buffer.from("first package"), b = Buffer.from("second package");
+  const sha = (x) => createHash("sha256").update(x).digest("hex");
+  const want = sha([sha(a), sha(b)].sort().join("\n")).slice(0, 32);
+  assert.equal(await modSetJobOf(frame(a, b), "arm64-v8a"), `${want}.arm64-v8a`);
+  assert.equal(await modSetJobOf(frame(b, a), "arm64-v8a"), `${want}.arm64-v8a`);
+  // One package is a mod's own job, the same package twice no set, and a cut body nothing.
+  assert.equal(await modSetJobOf(frame(a), "arm64-v8a"), null);
+  assert.equal(await modSetJobOf(frame(a, a), "arm64-v8a"), null);
+  assert.equal(await modSetJobOf(frame(a, b).subarray(0, 10), "arm64-v8a"), null);
+});
+
+test("the hourly trigger starts the cleaner on main", async () => {
+  await worker.scheduled({ cron: "47 * * * *" }, env, ctx);
+  assert.deepEqual(github.cleanDispatched, [{ ref: "main" }]);
+});
+
+test("a library is in its build's shard by its job's first digit, or in mods-<build> for a build of none", () => {
+  const b = "a".repeat(40);
+  assert.equal(libTag(b, "0f.arm64-v8a", 4), `mods-${b}-lib0`);
+  assert.equal(libTag(b, "7f.arm64-v8a", 4), `mods-${b}-lib1`);
+  assert.equal(libTag(b, "ff.arm64-v8a", 4), `mods-${b}-lib3`);
+  assert.equal(libTag(b, "ff.arm64-v8a", undefined), `mods-${b}`);
 });

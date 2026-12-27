@@ -22,6 +22,7 @@ Only `publish`, `index` and `register` write, from jobs that run nothing of the 
 checked and uploaded, and each answer is read as JSON and written again with the fields the game
 reads, so nothing a mod made can say more than that.
 """
+import calendar
 import hashlib
 import json
 import os
@@ -34,13 +35,14 @@ import time
 import urllib.error
 import urllib.request
 
+import registry_v2
+
 SCHEMA = 1
 STORE = "store"
 BUILDS = "builds.json"
 INDEX = "index.json"
 CATALOG = "https://horizon-rust.github.io/horizon-mods/index.json"
 # Sunrise's own catalog, which a game built on Sunrise lists beside Horizon's.
-SUNRISE_CATALOG = "https://sunrise-org.github.io/sunrise-mods/index.json"
 # Each ABI the store builds for, and the Rust target its SDK slices are named after.
 TARGETS = {
     "arm64-v8a": "aarch64-linux-android",
@@ -66,6 +68,23 @@ PROFILES = ("fast", "quick")
 
 def mods_tag(build):
     return f"mods-{build}"
+
+
+# The releases a build registered from 2026-12-10 on keeps its libraries in, beside mods-<build> (which keeps its index
+# and its answers): a release holds 1000 assets, and the 0.9.1 and 0.9.2 stores, libraries and answers in one release,
+# filled up again and again (2026-12-10). A job's release is by its first hex digit; the game reads it from the
+# index's row or the job's answer (`release`), the Worker from builds.json (`shards`).
+SHARDS = 4
+LIB_TAG = re.compile(r"mods-[0-9a-f]{40}-lib[0-9]")
+
+
+def lib_tag(build, job, shards):
+    """The release job `job`'s library goes to: mods-<build>-lib<n>, or mods-<build> for a build of no shards."""
+    return f"{mods_tag(build)}-lib{int(job[0], 16) * shards // 16}" if shards else mods_tag(build)
+
+
+def lib_tags(build, shards):
+    return [f"{mods_tag(build)}-lib{n}" for n in range(shards)]
 
 
 def job_of(source, abi):
@@ -164,7 +183,14 @@ def about_of(status, job):
         and job_of(source, abi) == job
     ):
         return {}
-    return {"id": mod, "version": version, "source": source, "abi": abi, "build": build}
+    about = {"id": mod, "version": version, "source": source, "abi": abi, "build": build}
+    # A set job's library (the mods with mixins a game has on, built together: mod_lib.py MIXINS) says the mods it
+    # holds; the game's Compile reads them to know which of its mods the library plays.
+    held = status.get("mods")
+    if mod == "mixins" and isinstance(held, list) and len(held) >= 2 and len(set(held)) == len(held) \
+            and all(isinstance(m, str) and ID.fullmatch(m) for m in held):
+        about["mods"] = held
+    return about
 
 
 def failure(about, error, settled):
@@ -177,10 +203,41 @@ def ensure_release(gh, tag, title):
         gh("release", "create", tag, "--prerelease", "--title", title, "--notes", "", check=False)
 
 
-def publish(result, build, gh, out, ask=None, built=True):
+def make_room(tag, needed):
+    """Room in mods-<build> release `tag` for `needed` more assets: its oldest answers the index holds past
+    ROOM_MINUTES (a phone waits on its own job a few minutes), then the older versions clean.py prunes near the
+    limit. A catalog puts hundreds of answers up in one run, which filled the 0.9.1 store before the hourly clean
+    came (2026-12-10)."""
+    import clean
+    listed = clean.assets(tag)
+    over = len(listed) + needed - (clean.RELEASE_HOLDS - 10)
+    if over <= 0:
+        return
+    index = index_now(tag, listed) or {}
+    gone, names = [], set()
+    for a in clean.answers_prunable(listed, index, time.time(), ROOM_MINUTES / 60) + clean.mods_prunable(listed, index):
+        if a["name"] not in names:
+            names.add(a["name"])
+            gone.append(a)
+    gone = gone[:over]
+    clean.left = len(gone)
+    for a in gone:
+        clean.delete(a)
+    print(f"{tag}: {len(listed)} assets, {len(gone)} deleted to make room for {needed}", flush=True)
+
+
+# How old an answer the index holds may be to go when a publish needs the room.
+ROOM_MINUTES = 30
+
+
+def publish(result, build, gh, out, ask=None, built=True, room=None, shards=0, into_index=None):
     """Puts the answer of every job in `result` up in mods-<build>, the library before its answer, and
     lets the sealed request go (one asked mod: `ask`, from the Compile service). The jobs are the
-    `*.status.json` in `result`, and for an asked mod JOB even when its build left nothing."""
+    `*.status.json` in `result`, and for an asked mod JOB even when its build left nothing.
+
+    A catalog's jobs (`into_index`, called with their index rows) have no phone waiting on an answer: their
+    libraries go up, and their answers and failures for good go straight into the index, no file each. Hundreds of
+    answer files from one catalog filled the 0.9.1 store before any could be pruned (2026-12-10)."""
     if not BUILD.fullmatch(build) or (ask is not None and not re.fullmatch(r"[0-9a-f]{32}", ask)):
         sys.exit(f"Not a request: {build} {ask}")
     jobs = sorted({p.name[: -len(".status.json")] for p in result.glob("*.status.json")} if result.is_dir() else set())
@@ -192,24 +249,61 @@ def publish(result, build, gh, out, ask=None, built=True):
     jobs = [job for job in jobs if JOB.fullmatch(job)]
     tag = mods_tag(build)
     ensure_release(gh, tag, f"Mods for {build[:12]}")
+    if room and jobs:
+        files = 0 if shards else 1
+        room(tag, files * len(jobs) if into_index else (files + 1) * len(jobs))
     out.mkdir(parents=True, exist_ok=True)
     told = []
+    rows = []
     for job in jobs:
         state, status, library = answer(result, job, built)
         if state == "done":
             so = out / f"{job}.so"
             os.replace(library, so)
-            gh("release", "upload", tag, str(so), "--clobber")
-            (out / f"{job}.json").write_text(json.dumps(status))
-            gh("release", "upload", tag, str(out / f"{job}.json"), "--clobber")
+            home = lib_tag(build, job, shards)
+            if home != tag:
+                ensure_release(gh, home, f"Mod libraries for {build[:12]}")
+                status = {**status, "release": home}
+            gh("release", "upload", home, str(so), "--clobber")
+            if into_index:
+                rows.append(entry(status, job, 0))
+            else:
+                (out / f"{job}.json").write_text(json.dumps(status))
+                gh("release", "upload", tag, str(out / f"{job}.json"), "--clobber")
             gh("release", "delete-asset", tag, f"{job}.failed.json", "-y", check=False)
+        elif into_index and status.get("settled"):
+            rows.append(entry(status, job, 0))
         else:
             (out / f"{job}.failed.json").write_text(json.dumps(status))
             gh("release", "upload", tag, str(out / f"{job}.failed.json"), "--clobber")
         told.append({k: v for k, v in status.items() if k in ("id", "version", "state", "error")})
+    if into_index and any(rows):
+        into_index([row for row in rows if row])
     if ask:
         gh("release", "delete-asset", "requests", f"{ask}.bin", "-y", check=False)
     print(json.dumps(told))
+
+
+def with_rows(previous, build, rows):
+    """Index `previous` with `rows` in, each job's row replacing the one before (a library done replaces its failure).
+    store.index carries them on while the library is there (done) or always (a failure for good)."""
+    jobs = {row["job"] for row in rows}
+    made = {"schema": SCHEMA, "build": build, "mods": [], "failed": [], **(previous or {})}
+    made["mods"] = [r for r in made["mods"] if r.get("job") not in jobs] + [r for r in rows if r["state"] == "done"]
+    made["failed"] = [r for r in made["failed"] if r.get("job") not in jobs] + [r for r in rows if r["state"] == "failed"]
+    return made
+
+
+def rows_into_index(build, gh, out):
+    """`into_index` for a catalog's publish: mods-<build>/index.json with the rows in, put up again."""
+    def put(rows):
+        tag = mods_tag(build)
+        made = with_rows(index_now(tag), build, rows)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / INDEX).write_text(json.dumps(made, indent=1))
+        gh("release", "upload", tag, str(out / INDEX), "--clobber")
+        print(f"{tag}: {len(rows)} rows put in the index", flush=True)
+    return put
 
 
 # ---- the index of one build -----------------------------------------------------------------------
@@ -242,8 +336,22 @@ def index(build, listed, read, previous=None):
         if done:
             if f"{job}.so" in names:
                 mods.append(row)
-        elif f"{job}.json" not in names:
+        # Its library there, the job is done, though its answer was pruned (`prunable`).
+        elif f"{job}.json" not in names and f"{job}.so" not in names:
             failed.append(row)
+    # Rows whose answers were pruned (`prunable`): a done one while its library is there, a failure for good always.
+    seen = {row["job"] for row in mods + failed}
+    for (job, state), row in sorted(kept.items()):
+        if job in seen or job.startswith("unplayable-") or row.get("build", build) != build:
+            continue
+        if state == "done" and f"{job}.json" not in names and f"{job}.so" in names:
+            mods.append(row)
+            seen.add(job)
+        elif state == "failed" and row.get("settled") and f"{job}.failed.json" not in names \
+                and f"{job}.json" not in names and f"{job}.so" not in names:
+            failed.append(row)
+            seen.add(job)
+    mods.sort(key=lambda row: row["job"])
     built = {row["id"] for row in mods}
     for mod, why in sorted(unplayable().items()):
         if mod not in built:
@@ -272,12 +380,44 @@ def entry(status, job, asset):
             and isinstance(identity, str)
         ):
             return None
+        home = status.get("release")
         return {"state": "done", "job": job, **about, "file": f"{job}.so", "library": name, "sha256": sha,
-                "size": size, "identity": identity, "asset": asset}
+                "size": size, "identity": identity, "asset": asset,
+                **({"release": home} if isinstance(home, str) and LIB_TAG.fullmatch(home) else {})}
     if status.get("state") == "failed":
         return {"state": "failed", "job": job, **about, "error": str(status.get("error", ""))[:600],
                 "settled": bool(status.get("settled")), "asset": asset}
     return None
+
+
+def index_now(tag, listed=None):
+    """mods-<build>/index.json as it is now, or None: read by its asset through the API, which an upload replaces,
+    never by the download link, whose cache served the copy from before. The catalog's index step read the index
+    its publish had just put up that way, made it again without the catalog's rows (which have no answer files) and
+    put that up: 0.9.2's store lost 180 libraries' rows and its phones built again what it had (2026-12-11)."""
+    listed = release_assets(tag) if listed is None else listed
+    asset = next((a for a in listed if a["name"] == INDEX), None)
+    if asset is None:
+        return None
+    for wait in (2, 4, 8, None):
+        try:
+            # None: another run has deleted it and not put its own up yet.
+            if asset is not None:
+                return json.loads(subprocess.run(
+                    ["gh", "api", "-H", "Accept: application/octet-stream",
+                     f"repos/{repo()}/releases/assets/{asset['id']}"],
+                    check=True, capture_output=True,
+                ).stdout)
+        except subprocess.CalledProcessError:
+            if wait is None:
+                raise
+        if wait is None:
+            break
+        # Another run's index replaced the one listed: its asset is a new one (a publish failed over it, 2026-12-14).
+        time.sleep(wait)
+        asset = next((a for a in release_assets(tag) if a["name"] == INDEX), None)
+    # Never None here: an index made from nothing loses the rows that have no answer files.
+    sys.exit(f"{tag}: its index was there and is gone")
 
 
 def release_assets(tag):
@@ -290,18 +430,65 @@ def release_assets(tag):
         ["gh", "api", "--paginate", "--slurp", f"repos/{repo()}/releases/{release['id']}/assets?per_page=100"],
         check=True, capture_output=True,
     ).stdout
-    return [{"name": a["name"], "id": a["id"]} for page in json.loads(pages) for a in page]
+    return [{"name": a["name"], "id": a["id"], "created_at": a.get("created_at", "")}
+            for page in json.loads(pages) for a in page]
+
+
+# An answer the index holds goes after this long: a phone that asked for the job has read it by then (it waits on the
+# answer file itself, and the Worker lets a request go after six hours, clean.py).
+ANSWER_HOURS = 6
+
+
+def prunable(made, listed, now=None):
+    """The assets of `listed` that are answers `made` (the index just uploaded) holds and that are older than
+    ANSWER_HOURS: a done job's `<job>.json` while its library is there, a failure for good's `<job>.failed.json`."""
+    now = time.time() if now is None else now
+    done = {row["job"] for row in made.get("mods", [])}
+    settled = {row["job"] for row in made.get("failed", []) if row.get("settled")}
+    out = []
+    for asset in listed:
+        name = asset["name"]
+        job = name[: -len(".failed.json")] if name.endswith(".failed.json") else name[: -len(".json")]
+        # A failure before the job was done is old news too.
+        held = (name.endswith(".failed.json") and (job in settled or job in done)) or (
+            name.endswith(".json") and not name.endswith(".failed.json") and job in done)
+        if not held or name == INDEX:
+            continue
+        try:
+            made_at = calendar.timegm(time.strptime(asset.get("created_at", ""), "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            continue
+        if now - made_at > ANSWER_HOURS * 3600:
+            out.append(asset)
+    return out
+
+
+def shard_assets(build, shards):
+    """The assets of build `build`'s library releases that are there."""
+    listed = []
+    for tag in lib_tags(build, shards):
+        try:
+            listed += release_assets(tag)
+        except subprocess.CalledProcessError:
+            pass
+    return listed
 
 
 def write_index(build, gh, out):
     tag = mods_tag(build)
-    listed = release_assets(tag)
-    previous = fetch_json(download_url(tag, INDEX)) if any(a["name"] == INDEX for a in listed) else None
+    listed = release_assets(tag) + shard_assets(build, int((build_row(build) or {}).get("shards") or 0))
+    previous = index_now(tag, listed)
     made = index(build, listed, lambda name: fetch_json(download_url(tag, name)), previous)
     out.mkdir(parents=True, exist_ok=True)
     (out / INDEX).write_text(json.dumps(made, indent=1))
     gh("release", "upload", tag, str(out / INDEX), "--clobber")
     print(f"{tag}: {len(made['mods'])} mods, {len(made['failed'])} failed")
+    # Only once the index that holds them is up: GitHub keeps 1000 assets per release.
+    gone = prunable(made, listed)
+    for asset in gone:
+        gh("api", "-X", "DELETE", f"repos/{repo()}/releases/assets/{asset['id']}", check=False, quiet=True)
+    if gone:
+        print(f"{tag}: {len(gone)} answers the index holds pruned, {len(listed) - len(gone)} assets left")
 
 
 # ---- the builds the store serves -------------------------------------------------------------------
@@ -318,7 +505,7 @@ def register(builds, build, nightly, profile, abi, apk=None, date=None, game=Non
     rows = [b for b in (builds or {}).get("builds", []) if isinstance(b, dict) and BUILD.fullmatch(str(b.get("build")))]
     row = next((b for b in rows if b["build"] == build), None)
     if row is None:
-        row = {"build": build, "abis": {}}
+        row = {"build": build, "abis": {}, "shards": SHARDS}
         rows.append(row)
     row.update({k: v for k, v in {"nightly": nightly, "date": date or time.strftime("%Y-%m-%d", time.gmtime()),
                                   "game": game, "profile": profile}.items() if v or k not in row})
@@ -359,7 +546,8 @@ def plan(catalog, build, abis, have, game=None, rebuild=()):
     sha256 and size, its job."""
     revoked = {(r.get("id"), r.get("sha256")) for r in catalog.get("revoked", []) if isinstance(r, dict)}
     # `rebuild`: mods built again although the index holds them (a port fixed after they were built).
-    held = {row["job"] for row in (have or {}).get("mods", []) if row.get("id") not in rebuild}
+    built = {row["job"] for row in (have or {}).get("mods", []) if row.get("id") not in rebuild}
+    held = set(built)
     held |= {row["job"] for row in (have or {}).get("failed", [])
              if row.get("settled") and not NOW_TAKEN.search(str(row.get("error", "")))
              # A port made or changed since the failure: built again with it.
@@ -370,8 +558,11 @@ def plan(catalog, build, abis, have, game=None, rebuild=()):
             continue
         if (project["id"], None) in revoked:
             continue
-        versions = project.get("versions", [])
-        for version in versions if project["kind"] == "native-mod" else versions[:1]:
+        # The newest version that can be built, alone: a store holds 1000 files, and with every version of every
+        # mod clean.py pruned the older ones (mods_prunable keeps the newest) and the next catalog built them again
+        # (0.9.2's store: 144 of its 370 libraries were older versions, full on 2026-12-10). An older version a
+        # phone has is built when it asks.
+        for version in project.get("versions", []):
             file = version.get("file") or {}
             source = str(file.get("sha256", ""))
             if not SHA256.fullmatch(source) or (project["id"], source) in revoked:
@@ -389,6 +580,10 @@ def plan(catalog, build, abis, have, game=None, rebuild=()):
                 seen.add(job)
                 planned.append({"id": project["id"], "version": str(version.get("version", "")), "url": file["url"],
                                 "sha256": source, "size": int(file["size"]), "abi": abi, "job": job})
+            # Built or to be built: the older versions wait for a phone. Failed for good: the one before it.
+            if project["kind"] != "native-mod" or any(job_of(source, abi) in built or job_of(source, abi) in seen
+                                                      for abi in abis):
+                break
     return planned
 
 
@@ -432,19 +627,29 @@ def main(argv):
         sys.exit(f"Not a build: {build!r}")
     if command == "publish":
         ask = os.environ.get("ASK") or None
+        # The catalog's run asks for no one (no ASK, no JOB).
+        catalog = not ask and not os.environ.get("JOB")
         publish(pathlib.Path(argv[2]), build, run_gh, pathlib.Path("answer"), ask,
-                os.environ.get("BUILT", "success") == "success")
+                os.environ.get("BUILT", "success") == "success", make_room,
+                int((build_row(build) or {}).get("shards") or 0),
+                rows_into_index(build, run_gh, pathlib.Path("answer")) if catalog else None)
     elif command == "index":
         write_index(build, run_gh, pathlib.Path("answer"))
     elif command == "plan":
-        catalog = fetch_json(CATALOG)
-        other = fetch_json(SUNRISE_CATALOG) or {}
+        # Horizon's index has been gone since GitHub flagged its organisation (26/11), and Starling
+        # takes no new Horizon mods: a catalog that isn't there plans nothing, Sunrise's still does.
+        # Sunrise serves only its signed v2 index since 26/11 (registry_v2.py), checked before it is read.
+        catalog = fetch_json(CATALOG) or {}
+        other = registry_v2.fetch_catalog(lambda url: fetch(url, 64 << 20)) or {}
         catalog = {**catalog, "projects": [*catalog.get("projects", []), *other.get("projects", [])],
                    "revoked": [*catalog.get("revoked", []), *other.get("revoked", [])]}
         known = build_row(build)
         if not known:
             sys.exit(f"{build} is not in the store's {BUILDS}: run store-base.yml for it first")
-        have = fetch_json(download_url(mods_tag(build), INDEX))
+        try:
+            have = index_now(mods_tag(build))
+        except (subprocess.CalledProcessError, IndexError):
+            have = None  # no mods release yet
         rebuild = set(os.environ.get("REBUILD", "").split())
         planned = plan(catalog, build, [a for a in abis() if a in known["abis"]], have, known.get("game"), rebuild)
         pathlib.Path(argv[2]).write_text(json.dumps(planned, indent=1))
