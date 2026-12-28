@@ -10,10 +10,9 @@ run-name: catalog ${{ inputs.build || vars.CATALOG_BUILD }} ${{ inputs.abi || 'a
 # runs nothing of them publishes. A mod already in the index, or failed there for good, is not built
 # again; run it again after the catalog grows.
 on:
-  # Every three hours for the release players have (the repository variable CATALOG_BUILD): the catalog grows
-  # every day, and a version no run built yet is one each player waits for a build of.
-  schedule:
-    - cron: '17 */3 * * *'
+  # Disabled on this fork (re-enable after setting repository variable CATALOG_BUILD):
+  # schedule:
+  #   - cron: '17 */3 * * *'
   workflow_dispatch:
     inputs:
       build:
