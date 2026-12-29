@@ -1,0 +1,15 @@
+{
+  "starling_fps_boost.settings.general": "Performance",
+  "starling_fps_boost.settings.preset": "FPS Preset",
+  "starling_fps_boost.settings.preset.tooltip": "Choose Off (restore original), Balanced (sharp visuals, real culling wins), Max FPS (aggressive mobile savings), or Safe Chunks (helps prevent sky/chunk glitches when raising render distance).",
+  "starling_fps_boost.settings.preset.off": "Off (Original)",
+  "starling_fps_boost.settings.preset.balanced": "Balanced",
+  "starling_fps_boost.settings.preset.max": "Max FPS",
+  "starling_fps_boost.settings.preset.safe": "Safe Chunks",
+  "starling_fps_boost.settings.lift_cap": "Lift 60 FPS cap",
+  "starling_fps_boost.settings.lift_cap.tooltip": "Lets your own Max Framerate apply instead of Starling's default 60 FPS mobile cap. Never overrides Battery Mode, idle throttling, or minimized windows.",
+  "starling_fps_boost.settings.res_scale": "Render scale (%)",
+  "starling_fps_boost.settings.res_scale.tooltip": "Internal 3D resolution scale applied when a preset is active (100 = native sharp, 75 = smooth mobile boost, 50 = maximum speed).",
+  "starling_fps_boost.settings.fps_hud": "Show live FPS bar",
+  "starling_fps_boost.settings.fps_hud.tooltip": "Displays compact live FPS and frame time on the action bar once per second."
+}
